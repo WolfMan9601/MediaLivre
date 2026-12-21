@@ -5,12 +5,19 @@ import hashlib
 import tempfile
 import threading
 import time
+import os
 from pathlib import Path
 from unittest.mock import patch
+
+if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import QApplication
 from yt_dlp.utils import DownloadError
 
 from medialivre import (
+    CollectionSelectionDialog,
     DirectMediaCancelled,
     DownloadWorker,
     InstallerDownloadWorker,
@@ -18,6 +25,8 @@ from medialivre import (
     SkipCurrentItem,
     UpdateCheckWorker,
     collection_items,
+    classify_collection_genre,
+    collection_item_matches,
     container_options,
     extract_sha256,
     is_collection_url,
@@ -93,6 +102,44 @@ class UrlValidationTests(unittest.TestCase):
         })
         self.assertEqual([item["index"] for item in items], [2, 3])
         self.assertEqual([item["title"] for item in items], ["Segundo", "Terceiro"])
+
+    def test_preserves_available_flat_collection_metadata(self):
+        item = collection_items({
+            "entries": [{
+                "id": "track-1",
+                "title": "Coração Distante",
+                "url": "https://example.com/track-1",
+                "artist": "Os Filhos de Goiás",
+                "genre": "Sertanejo",
+                "categories": ["Music"],
+                "tags": ["modão", "amor distante"],
+            }]
+        })[0]
+        self.assertEqual(item["artist"], "Os Filhos de Goiás")
+        self.assertEqual(item["genre"], "Sertanejo")
+        self.assertEqual(item["categories"], ["Music"])
+        self.assertEqual(item["tags"], ["modão", "amor distante"])
+
+    def test_collection_search_ignores_accents_and_uses_metadata(self):
+        item = {
+            "title": "Coração Distante",
+            "artist": "Os Filhos de Goiás",
+            "tags": ["modão", "amor distante"],
+        }
+        self.assertTrue(collection_item_matches(item, query="coracao distante"))
+        self.assertTrue(collection_item_matches(item, query="modao"))
+        self.assertFalse(collection_item_matches(item, query="pop"))
+
+    def test_genre_classification_prefers_explicit_metadata_then_estimates(self):
+        explicit = {"title": "Canção", "genre": "Sertanejo"}
+        estimated = {"title": "Modão de viola - Coração Distante"}
+        unknown = {"title": "Faixa sem dados"}
+        self.assertEqual(classify_collection_genre(explicit), ("Sertanejo", False))
+        self.assertEqual(classify_collection_genre(estimated), ("Sertanejo", True))
+        self.assertEqual(classify_collection_genre(unknown), ("Não identificado", True))
+        self.assertTrue(collection_item_matches(estimated, selected_genre="Sertanejo"))
+        self.assertFalse(collection_item_matches(unknown, selected_genre="Sertanejo"))
+
 
     def test_reports_specific_extractor_for_supported_source(self):
         names = matching_extractors("https://www.youtube.com/watch?v=abc123")
@@ -646,6 +693,30 @@ class PlaylistProgressTests(unittest.TestCase):
         with self.assertRaises(SkipCurrentItem):
             worker._progress_hook({"status": "downloading", "info_dict": {"title": "Primeiro"}})
         self.assertFalse(worker.skip_requested.is_set())
+
+
+class CollectionSelectionDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_genre_filter_and_select_only_visible_unchecks_hidden_items(self):
+        items = [
+            {"index": 1, "id": "s1", "title": "Modão Sertanejo", "genre": "Sertanejo", "url": "https://example.test/1"},
+            {"index": 2, "id": "p1", "title": "Noite Pop", "genre": "Pop", "url": "https://example.test/2"},
+        ]
+        dialog = CollectionSelectionDialog("Teste", items)
+        try:
+            genre_index = dialog.genre_filter.findData("Sertanejo")
+            self.assertGreaterEqual(genre_index, 0)
+            dialog.genre_filter.setCurrentIndex(genre_index)
+            self.assertFalse(dialog.items_list.item(0).isHidden())
+            self.assertTrue(dialog.items_list.item(1).isHidden())
+            dialog._select_filtered()
+            self.assertEqual([item["id"] for item in dialog.selected_items()], ["s1"])
+            self.assertIn("1 de 2", dialog.results_label.text())
+        finally:
+            dialog.close()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 from functools import lru_cache
@@ -53,7 +54,7 @@ from download_scheduler import ScheduleStore, ScheduledDownload, default_databas
 from urllib.request import Request, urlopen
 
 APP_NAME = "MediaLivre"
-APP_VERSION = "0.15.1"
+APP_VERSION = "0.15.2"
 UPDATE_REPOSITORY = os.environ.get("MEDIALIVRE_UPDATE_REPOSITORY", "WolfMan9601/MediaLivre")
 
 DIRECT_MEDIA_EXTENSIONS = {
@@ -308,6 +309,89 @@ def playlist_enabled(url: str, requested: bool) -> bool:
     return bool(requested and is_collection_url(url))
 
 
+def _metadata_text(value) -> str:
+    """Flatten lightweight yt-dlp metadata fields into searchable text."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        return " ".join(_metadata_text(part) for part in value.values() if part)
+    if isinstance(value, (list, tuple, set)):
+        return " ".join(_metadata_text(part) for part in value if part)
+    if isinstance(value, (int, float)):
+        return str(value)
+    return ""
+
+
+def _normalized_collection_text(value) -> str:
+    text = unicodedata.normalize("NFKD", _metadata_text(value))
+    text = "".join(character for character in text if not unicodedata.combining(character))
+    return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
+
+
+COLLECTION_GENRE_KEYWORDS = (
+    ("Sertanejo", ("sertanejo", "modao", "moda de viola", "sertanejo universitario")),
+    ("Forró / Piseiro", ("forro", "piseiro", "pisadinha", "vaquejada")),
+    ("Gospel", ("gospel", "louvor", "adoracao", "worship", "evangelico", "evangelica")),
+    ("Rap / Hip-hop", ("hip hop", "hiphop", "rap")),
+    ("Funk", ("funk carioca", "funk brasileiro", "mandelao", "funk")),
+    ("Pagode / Samba", ("pagode", "samba")),
+    ("Arrocha / Brega", ("arrocha", "brega", "seresta")),
+    ("Axé", ("axe", "axe music")),
+    ("K-pop", ("k pop", "kpop")),
+    ("Reggaeton / Latino", ("reggaeton", "musica latina", "latin pop")),
+    ("Eletrônica", ("musica eletronica", "eletronica", "techno", "house music", "trance")),
+    ("Rock / Metal", ("hard rock", "rock", "metal", "punk rock")),
+    ("MPB", ("mpb", "musica popular brasileira")),
+    ("Reggae", ("reggae",)),
+    ("Pop", ("pop brasileiro", "pop")),
+    ("Country", ("country music", "country")),
+)
+
+
+def _match_collection_genre(text: str) -> str | None:
+    normalized = _normalized_collection_text(text)
+    padded = f" {normalized} "
+    for label, keywords in COLLECTION_GENRE_KEYWORDS:
+        for keyword in keywords:
+            normalized_keyword = _normalized_collection_text(keyword)
+            if f" {normalized_keyword} " in padded:
+                return label
+    return None
+
+
+def collection_item_search_text(item: dict) -> str:
+    """Build searchable text from title, artist and metadata yt-dlp already provided."""
+    return " ".join(
+        _metadata_text(item.get(key))
+        for key in ("title", "artist", "track", "album", "genre", "categories", "tags", "channel")
+        if item.get(key)
+    )
+
+
+def classify_collection_genre(item: dict) -> tuple[str, bool]:
+    """Return (genre, estimated); estimation never triggers per-track network requests."""
+    explicit_genre = _metadata_text(item.get("genre")).strip()
+    normalized_explicit = _normalized_collection_text(explicit_genre)
+    if normalized_explicit and normalized_explicit not in {"music", "musica", "music video", "music videos"}:
+        return _match_collection_genre(explicit_genre) or explicit_genre[:60], False
+    match = _match_collection_genre(collection_item_search_text(item))
+    return (match, True) if match else ("Não identificado", True)
+
+
+def collection_item_matches(item: dict, query: str = "", selected_genre: str | None = None) -> bool:
+    """Check an entry against its text query and selected genre filter."""
+    genre, _estimated = classify_collection_genre(item)
+    if selected_genre and genre != selected_genre:
+        return False
+    normalized_query = _normalized_collection_text(query)
+    if not normalized_query:
+        return True
+    searchable = _normalized_collection_text(f"{collection_item_search_text(item)} {genre}")
+    return normalized_query in searchable
+
+
 def collection_items(info: dict) -> list[dict]:
     """Normalize flat yt-dlp collection entries for the picker and worker."""
     items: list[dict] = []
@@ -326,12 +410,17 @@ def collection_items(info: dict) -> list[dict]:
             index = int(entry.get("playlist_index") or position)
         except (TypeError, ValueError):
             index = position
-        items.append({
+        item = {
             "index": index,
             "id": str(entry.get("id") or index),
             "title": str(entry.get("title") or f"Item {index}"),
             "url": item_url,
-        })
+        }
+        for key in ("artist", "track", "album", "genre", "categories", "tags", "channel"):
+            value = entry.get(key)
+            if value not in (None, "", [], {}):
+                item[key] = value
+        items.append(item)
     return items
 
 
@@ -699,31 +788,70 @@ class CollectionSelectionDialog(QDialog):
     def __init__(self, title: str, items: list[dict], parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Escolher itens para transferir")
-        self.setMinimumSize(720, 500)
+        self.setMinimumSize(820, 580)
         layout = QVBoxLayout(self)
         heading = QLabel(
-            f"{title}\nDesmarque os itens que não pretende baixar. "
-            "Pode saltar o item atual durante a transferência."
+            f"{title}\nPesquise por título ou metadados, ou filtre por género. "
+            "Use ‘Selecionar só os filtrados’ para desmarcar automaticamente os itens ocultos."
         )
         heading.setWordWrap(True)
         layout.addWidget(heading)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Pesquisar título, artista, género ou etiquetas…")
+        layout.addWidget(self.search_input)
+
+        genre_counts: dict[str, int] = {}
+        for item in items:
+            genre, _estimated = classify_collection_genre(item)
+            genre_counts[genre] = genre_counts.get(genre, 0) + 1
+        genre_row = QHBoxLayout()
+        genre_row.addWidget(QLabel("Género:"))
+        self.genre_filter = QComboBox()
+        self.genre_filter.addItem(f"Todos os géneros ({len(items)})", None)
+        for genre in sorted(genre_counts, key=_normalized_collection_text):
+            self.genre_filter.addItem(f"{genre} ({genre_counts[genre]})", genre)
+        genre_row.addWidget(self.genre_filter, 1)
+        layout.addLayout(genre_row)
+
+        note = QLabel(
+            "A pesquisa usa os metadados disponíveis. Quando não há género explícito, a classificação é "
+            "aproximada, inferida localmente do título/metadados e pode falhar; não são consultadas faixas "
+            "uma a uma. Mixes do YouTube podem incluir recomendações já devolvidas como itens da própria lista."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        self.results_label = QLabel()
+        layout.addWidget(self.results_label)
         self.items_list = QListWidget()
         self.items_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         for item in items:
-            row = QListWidgetItem(f"{item['index']}. {item['title']}")
+            genre, estimated = classify_collection_genre(item)
+            estimate_marker = " · aproximado" if estimated else ""
+            row = QListWidgetItem(f"{item['index']}. {item['title']} — {genre}{estimate_marker}")
             row.setData(Qt.ItemDataRole.UserRole, item)
+            row.setData(Qt.ItemDataRole.UserRole + 1, genre)
+            row.setData(
+                Qt.ItemDataRole.UserRole + 2,
+                _normalized_collection_text(f"{collection_item_search_text(item)} {genre}"),
+            )
             row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             row.setCheckState(Qt.CheckState.Checked)
-            row.setToolTip(item["url"])
+            row.setToolTip(f"{item.get('url', '')}\nGénero: {genre}{' (aproximado)' if estimated else ''}")
             self.items_list.addItem(row)
         layout.addWidget(self.items_list, 1)
+
         actions = QHBoxLayout()
         select_all = QPushButton("Selecionar todos")
         clear_all = QPushButton("Limpar seleção")
+        select_filtered = QPushButton("Selecionar só os filtrados")
         select_all.clicked.connect(lambda: self._set_all(Qt.CheckState.Checked))
         clear_all.clicked.connect(lambda: self._set_all(Qt.CheckState.Unchecked))
+        select_filtered.clicked.connect(self._select_filtered)
         actions.addWidget(select_all)
         actions.addWidget(clear_all)
+        actions.addWidget(select_filtered)
         actions.addStretch()
         layout.addLayout(actions)
         buttons = QDialogButtonBox(
@@ -732,10 +860,47 @@ class CollectionSelectionDialog(QDialog):
         buttons.accepted.connect(self._accept_if_selected)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.search_input.textChanged.connect(self._refresh_filter)
+        self.genre_filter.currentIndexChanged.connect(self._refresh_filter)
+        self.items_list.itemChanged.connect(self._update_counts)
+        self._refresh_filter()
 
     def _set_all(self, state: Qt.CheckState) -> None:
         for index in range(self.items_list.count()):
             self.items_list.item(index).setCheckState(state)
+        self._update_counts()
+
+    def _select_filtered(self) -> None:
+        for index in range(self.items_list.count()):
+            row = self.items_list.item(index)
+            row.setCheckState(
+                Qt.CheckState.Checked if not row.isHidden() else Qt.CheckState.Unchecked
+            )
+        self._update_counts()
+
+    def _refresh_filter(self, *_args) -> None:
+        query = _normalized_collection_text(self.search_input.text())
+        selected_genre = self.genre_filter.currentData()
+        for index in range(self.items_list.count()):
+            row = self.items_list.item(index)
+            genre = row.data(Qt.ItemDataRole.UserRole + 1)
+            searchable = row.data(Qt.ItemDataRole.UserRole + 2) or ""
+            matches = (not selected_genre or genre == selected_genre) and (not query or query in searchable)
+            row.setHidden(not matches)
+        self._update_counts()
+
+    def _update_counts(self, *_args) -> None:
+        visible = 0
+        selected = 0
+        for index in range(self.items_list.count()):
+            row = self.items_list.item(index)
+            if not row.isHidden():
+                visible += 1
+            if row.checkState() == Qt.CheckState.Checked:
+                selected += 1
+        self.results_label.setText(
+            f"A mostrar {visible} de {self.items_list.count()} · {selected} selecionado(s)"
+        )
 
     def _accept_if_selected(self) -> None:
         if not self.selected_items():
