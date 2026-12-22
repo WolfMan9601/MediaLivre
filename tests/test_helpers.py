@@ -25,7 +25,7 @@ from medialivre import (
     SkipCurrentItem,
     UpdateCheckWorker,
     collection_items,
-    classify_collection_genre,
+    classify_collection_artists,
     collection_item_matches,
     container_options,
     extract_sha256,
@@ -110,6 +110,9 @@ class UrlValidationTests(unittest.TestCase):
                 "title": "Coração Distante",
                 "url": "https://example.com/track-1",
                 "artist": "Os Filhos de Goiás",
+                "artists": ["Os Filhos de Goiás", "Mariana Silva"],
+                "album_artist": "Os Filhos de Goiás",
+                "uploader": "Canal Goiás",
                 "genre": "Sertanejo",
                 "categories": ["Music"],
                 "tags": ["modão", "amor distante"],
@@ -119,6 +122,9 @@ class UrlValidationTests(unittest.TestCase):
         self.assertEqual(item["genre"], "Sertanejo")
         self.assertEqual(item["categories"], ["Music"])
         self.assertEqual(item["tags"], ["modão", "amor distante"])
+        self.assertEqual(item["artists"], ["Os Filhos de Goiás", "Mariana Silva"])
+        self.assertEqual(item["album_artist"], "Os Filhos de Goiás")
+        self.assertEqual(item["uploader"], "Canal Goiás")
 
     def test_collection_search_ignores_accents_and_uses_metadata(self):
         item = {
@@ -130,15 +136,19 @@ class UrlValidationTests(unittest.TestCase):
         self.assertTrue(collection_item_matches(item, query="modao"))
         self.assertFalse(collection_item_matches(item, query="pop"))
 
-    def test_genre_classification_prefers_explicit_metadata_then_estimates(self):
-        explicit = {"title": "Canção", "genre": "Sertanejo"}
-        estimated = {"title": "Modão de viola - Coração Distante"}
+    def test_artist_detection_prefers_metadata_then_estimates_from_title_or_channel(self):
+        explicit = {"title": "Canção", "artist": "Os Filhos de Goiás"}
+        collaboration = {"title": "Dueto", "artists": [{"name": "Lia"}, "João"]}
+        estimated = {"title": "Os Filhos de Goiás - Coração Distante"}
+        channel = {"title": "Faixa sem artista no título", "channel": "Canal Goiás"}
         unknown = {"title": "Faixa sem dados"}
-        self.assertEqual(classify_collection_genre(explicit), ("Sertanejo", False))
-        self.assertEqual(classify_collection_genre(estimated), ("Sertanejo", True))
-        self.assertEqual(classify_collection_genre(unknown), ("Não identificado", True))
-        self.assertTrue(collection_item_matches(estimated, selected_genre="Sertanejo"))
-        self.assertFalse(collection_item_matches(unknown, selected_genre="Sertanejo"))
+        self.assertEqual(classify_collection_artists(explicit), (("Os Filhos de Goiás",), False))
+        self.assertEqual(classify_collection_artists(collaboration), (("Lia", "João"), False))
+        self.assertEqual(classify_collection_artists(estimated), (("Os Filhos de Goiás",), True))
+        self.assertEqual(classify_collection_artists(channel), (("Canal Goiás",), True))
+        self.assertEqual(classify_collection_artists(unknown), (("Não identificado",), True))
+        self.assertTrue(collection_item_matches(estimated, selected_artist="os filhos de goias"))
+        self.assertFalse(collection_item_matches(unknown, selected_artist="Os Filhos de Goiás"))
 
 
     def test_reports_specific_extractor_for_supported_source(self):
@@ -700,21 +710,24 @@ class CollectionSelectionDialogTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_genre_filter_and_select_only_visible_unchecks_hidden_items(self):
+    def test_artist_options_filter_playlist_and_select_only_visible_unchecks_hidden_items(self):
         items = [
-            {"index": 1, "id": "s1", "title": "Modão Sertanejo", "genre": "Sertanejo", "url": "https://example.test/1"},
-            {"index": 2, "id": "p1", "title": "Noite Pop", "genre": "Pop", "url": "https://example.test/2"},
+            {"index": 1, "id": "s1", "title": "Coração Distante", "artist": "Os Filhos de Goiás", "url": "https://example.test/1"},
+            {"index": 2, "id": "p1", "title": "Noite de Verão", "artist": "Banda Solar", "url": "https://example.test/2"},
+            {"index": 3, "id": "s2", "title": "Dueto", "artists": ["Os Filhos de Goiás", "Mariana Silva"], "url": "https://example.test/3"},
         ]
         dialog = CollectionSelectionDialog("Teste", items)
         try:
-            genre_index = dialog.genre_filter.findData("Sertanejo")
-            self.assertGreaterEqual(genre_index, 0)
-            dialog.genre_filter.setCurrentIndex(genre_index)
+            artist_index = dialog.artist_filter.findData("os filhos de goias")
+            self.assertGreaterEqual(artist_index, 0)
+            self.assertIn("(2)", dialog.artist_filter.itemText(artist_index))
+            dialog.artist_filter.setCurrentIndex(artist_index)
             self.assertFalse(dialog.items_list.item(0).isHidden())
             self.assertTrue(dialog.items_list.item(1).isHidden())
+            self.assertFalse(dialog.items_list.item(2).isHidden())
             dialog._select_filtered()
-            self.assertEqual([item["id"] for item in dialog.selected_items()], ["s1"])
-            self.assertIn("1 de 2", dialog.results_label.text())
+            self.assertEqual([item["id"] for item in dialog.selected_items()], ["s1", "s2"])
+            self.assertIn("2 de 3", dialog.results_label.text())
         finally:
             dialog.close()
 

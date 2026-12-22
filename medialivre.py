@@ -54,7 +54,7 @@ from download_scheduler import ScheduleStore, ScheduledDownload, default_databas
 from urllib.request import Request, urlopen
 
 APP_NAME = "MediaLivre"
-APP_VERSION = "0.15.2"
+APP_VERSION = "0.15.3"
 UPDATE_REPOSITORY = os.environ.get("MEDIALIVRE_UPDATE_REPOSITORY", "WolfMan9601/MediaLivre")
 
 DIRECT_MEDIA_EXTENSIONS = {
@@ -330,65 +330,109 @@ def _normalized_collection_text(value) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
 
 
-COLLECTION_GENRE_KEYWORDS = (
-    ("Sertanejo", ("sertanejo", "modao", "moda de viola", "sertanejo universitario")),
-    ("Forró / Piseiro", ("forro", "piseiro", "pisadinha", "vaquejada")),
-    ("Gospel", ("gospel", "louvor", "adoracao", "worship", "evangelico", "evangelica")),
-    ("Rap / Hip-hop", ("hip hop", "hiphop", "rap")),
-    ("Funk", ("funk carioca", "funk brasileiro", "mandelao", "funk")),
-    ("Pagode / Samba", ("pagode", "samba")),
-    ("Arrocha / Brega", ("arrocha", "brega", "seresta")),
-    ("Axé", ("axe", "axe music")),
-    ("K-pop", ("k pop", "kpop")),
-    ("Reggaeton / Latino", ("reggaeton", "musica latina", "latin pop")),
-    ("Eletrônica", ("musica eletronica", "eletronica", "techno", "house music", "trance")),
-    ("Rock / Metal", ("hard rock", "rock", "metal", "punk rock")),
-    ("MPB", ("mpb", "musica popular brasileira")),
-    ("Reggae", ("reggae",)),
-    ("Pop", ("pop brasileiro", "pop")),
-    ("Country", ("country music", "country")),
-)
+COLLECTION_ARTIST_METADATA_KEYS = ("artists", "artist", "album_artist")
+COLLECTION_CHANNEL_METADATA_KEYS = ("uploader", "creator", "channel")
+GENERIC_ARTIST_TITLES = {
+    "official audio", "official video", "lyric video", "lyrics", "music video",
+    "full album", "visualizer", "trailer", "teaser",
+}
 
 
-def _match_collection_genre(text: str) -> str | None:
-    normalized = _normalized_collection_text(text)
-    padded = f" {normalized} "
-    for label, keywords in COLLECTION_GENRE_KEYWORDS:
-        for keyword in keywords:
-            normalized_keyword = _normalized_collection_text(keyword)
-            if f" {normalized_keyword} " in padded:
-                return label
-    return None
+def _metadata_artist_names(value, split_commas: bool = False) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        for key in ("name", "artist", "title"):
+            if value.get(key):
+                return _metadata_artist_names(value[key], split_commas)
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [
+            name
+            for part in value
+            for name in _metadata_artist_names(part, split_commas)
+        ]
+    if not isinstance(value, str):
+        return []
+    separators = r"\s*[;,]\s*" if split_commas else r"\s*;\s*"
+    return [part.strip(" \t\r\n-–—") for part in re.split(separators, value) if part.strip(" \t\r\n-–—")]
+
+
+def _unique_artist_names(names) -> tuple[str, ...]:
+    unique: dict[str, str] = {}
+    for name in names:
+        cleaned = _metadata_text(name).strip(" \t\r\n-–—")
+        key = _normalized_collection_text(cleaned)
+        if key and key not in unique:
+            unique[key] = cleaned
+    return tuple(unique.values())
+
+
+def _artist_from_collection_title(title: str) -> str | None:
+    """Conservatively infer the leading artist in common ‘Artist - Track’ titles."""
+    match = re.match(r"^(.{2,80}?)\s+[–—-]\s+\S", str(title or "").strip())
+    if not match:
+        return None
+    candidate = match.group(1).strip(" \t\r\n-–—")
+    normalized = _normalized_collection_text(candidate)
+    word_count = len(normalized.split())
+    if (
+        not normalized
+        or normalized in GENERIC_ARTIST_TITLES
+        or not 1 <= word_count <= 8
+        or not any(character.isalpha() for character in candidate)
+    ):
+        return None
+    return candidate
+
+
+def classify_collection_artists(item: dict) -> tuple[tuple[str, ...], bool]:
+    """Return artist names and whether they were estimated, without fetching individual tracks."""
+    explicit_names = _unique_artist_names(
+        name
+        for key in COLLECTION_ARTIST_METADATA_KEYS
+        for name in _metadata_artist_names(item.get(key), split_commas=(key == "artists"))
+    )
+    if explicit_names:
+        return explicit_names, False
+
+    title_artist = _artist_from_collection_title(_metadata_text(item.get("title")))
+    if title_artist:
+        return (title_artist,), True
+
+    channel_names = _unique_artist_names(
+        name
+        for key in COLLECTION_CHANNEL_METADATA_KEYS
+        for name in _metadata_artist_names(item.get(key))
+    )
+    return channel_names or ("Não identificado",), True
 
 
 def collection_item_search_text(item: dict) -> str:
     """Build searchable text from title, artist and metadata yt-dlp already provided."""
     return " ".join(
         _metadata_text(item.get(key))
-        for key in ("title", "artist", "track", "album", "genre", "categories", "tags", "channel")
+        for key in (
+            "title", "artists", "artist", "album_artist", "track", "album", "genre",
+            "categories", "tags", "uploader", "creator", "channel",
+        )
         if item.get(key)
     )
 
 
-def classify_collection_genre(item: dict) -> tuple[str, bool]:
-    """Return (genre, estimated); estimation never triggers per-track network requests."""
-    explicit_genre = _metadata_text(item.get("genre")).strip()
-    normalized_explicit = _normalized_collection_text(explicit_genre)
-    if normalized_explicit and normalized_explicit not in {"music", "musica", "music video", "music videos"}:
-        return _match_collection_genre(explicit_genre) or explicit_genre[:60], False
-    match = _match_collection_genre(collection_item_search_text(item))
-    return (match, True) if match else ("Não identificado", True)
-
-
-def collection_item_matches(item: dict, query: str = "", selected_genre: str | None = None) -> bool:
-    """Check an entry against its text query and selected genre filter."""
-    genre, _estimated = classify_collection_genre(item)
-    if selected_genre and genre != selected_genre:
+def collection_item_matches(item: dict, query: str = "", selected_artist: str | None = None) -> bool:
+    """Check an entry against its text query and selected artist."""
+    artists, _estimated = classify_collection_artists(item)
+    if selected_artist and _normalized_collection_text(selected_artist) not in {
+        _normalized_collection_text(artist) for artist in artists
+    }:
         return False
     normalized_query = _normalized_collection_text(query)
     if not normalized_query:
         return True
-    searchable = _normalized_collection_text(f"{collection_item_search_text(item)} {genre}")
+    searchable = _normalized_collection_text(
+        f"{collection_item_search_text(item)} {' '.join(artists)}"
+    )
     return normalized_query in searchable
 
 
@@ -416,7 +460,10 @@ def collection_items(info: dict) -> list[dict]:
             "title": str(entry.get("title") or f"Item {index}"),
             "url": item_url,
         }
-        for key in ("artist", "track", "album", "genre", "categories", "tags", "channel"):
+        for key in (
+            "artists", "artist", "album_artist", "track", "album", "genre",
+            "categories", "tags", "uploader", "creator", "channel",
+        ):
             value = entry.get(key)
             if value not in (None, "", [], {}):
                 item[key] = value
@@ -791,32 +838,46 @@ class CollectionSelectionDialog(QDialog):
         self.setMinimumSize(820, 580)
         layout = QVBoxLayout(self)
         heading = QLabel(
-            f"{title}\nPesquise por título ou metadados, ou filtre por género. "
+            f"{title}\nPesquise por título ou metadados, ou filtre por artista. "
             "Use ‘Selecionar só os filtrados’ para desmarcar automaticamente os itens ocultos."
         )
         heading.setWordWrap(True)
         layout.addWidget(heading)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Pesquisar título, artista, género ou etiquetas…")
+        self.search_input.setPlaceholderText("Pesquisar título, artista ou metadados…")
         layout.addWidget(self.search_input)
 
-        genre_counts: dict[str, int] = {}
+        artist_names: dict[str, str] = {}
+        artist_counts: dict[str, int] = {}
+        artist_approximate_counts: dict[str, int] = {}
         for item in items:
-            genre, _estimated = classify_collection_genre(item)
-            genre_counts[genre] = genre_counts.get(genre, 0) + 1
-        genre_row = QHBoxLayout()
-        genre_row.addWidget(QLabel("Género:"))
-        self.genre_filter = QComboBox()
-        self.genre_filter.addItem(f"Todos os géneros ({len(items)})", None)
-        for genre in sorted(genre_counts, key=_normalized_collection_text):
-            self.genre_filter.addItem(f"{genre} ({genre_counts[genre]})", genre)
-        genre_row.addWidget(self.genre_filter, 1)
-        layout.addLayout(genre_row)
+            artists, estimated = classify_collection_artists(item)
+            for artist in artists:
+                key = _normalized_collection_text(artist)
+                if not key:
+                    continue
+                if key not in artist_names or not estimated:
+                    artist_names[key] = artist
+                artist_counts[key] = artist_counts.get(key, 0) + 1
+                if estimated:
+                    artist_approximate_counts[key] = artist_approximate_counts.get(key, 0) + 1
+        artist_row = QHBoxLayout()
+        artist_row.addWidget(QLabel("Artista:"))
+        self.artist_filter = QComboBox()
+        self.artist_filter.addItem(f"Todos os artistas ({len(items)})", None)
+        for key in sorted(artist_names, key=lambda artist_key: _normalized_collection_text(artist_names[artist_key])):
+            name = artist_names[key]
+            all_approximate = artist_approximate_counts.get(key, 0) == artist_counts[key]
+            marker = " · aproximado" if all_approximate else ""
+            self.artist_filter.addItem(f"{name}{marker} ({artist_counts[key]})", key)
+        artist_row.addWidget(self.artist_filter, 1)
+        layout.addLayout(artist_row)
 
         note = QLabel(
-            "A pesquisa usa os metadados disponíveis. Quando não há género explícito, a classificação é "
-            "aproximada, inferida localmente do título/metadados e pode falhar; não são consultadas faixas "
+            "A lista usa o artista indicado nos metadados quando existe; caso contrário, tenta inferi-lo "
+            "localmente do padrão ‘Artista - Música’ ou do canal/uploader. Nomes aproximados podem falhar; "
+            "não são consultadas faixas "
             "uma a uma. Mixes do YouTube podem incluir recomendações já devolvidas como itens da própria lista."
         )
         note.setWordWrap(True)
@@ -827,18 +888,22 @@ class CollectionSelectionDialog(QDialog):
         self.items_list = QListWidget()
         self.items_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         for item in items:
-            genre, estimated = classify_collection_genre(item)
+            artists, estimated = classify_collection_artists(item)
+            artist_display = " & ".join(artists)
             estimate_marker = " · aproximado" if estimated else ""
-            row = QListWidgetItem(f"{item['index']}. {item['title']} — {genre}{estimate_marker}")
+            row = QListWidgetItem(f"{item['index']}. {item['title']} — {artist_display}{estimate_marker}")
             row.setData(Qt.ItemDataRole.UserRole, item)
-            row.setData(Qt.ItemDataRole.UserRole + 1, genre)
+            row.setData(Qt.ItemDataRole.UserRole + 1, [_normalized_collection_text(artist) for artist in artists])
             row.setData(
                 Qt.ItemDataRole.UserRole + 2,
-                _normalized_collection_text(f"{collection_item_search_text(item)} {genre}"),
+                _normalized_collection_text(f"{collection_item_search_text(item)} {' '.join(artists)}"),
             )
             row.setFlags(row.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             row.setCheckState(Qt.CheckState.Checked)
-            row.setToolTip(f"{item.get('url', '')}\nGénero: {genre}{' (aproximado)' if estimated else ''}")
+            row.setToolTip(
+                f"{item.get('url', '')}\nArtista(s): {artist_display}"
+                f"{' (aproximado)' if estimated else ''}"
+            )
             self.items_list.addItem(row)
         layout.addWidget(self.items_list, 1)
 
@@ -861,7 +926,7 @@ class CollectionSelectionDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.search_input.textChanged.connect(self._refresh_filter)
-        self.genre_filter.currentIndexChanged.connect(self._refresh_filter)
+        self.artist_filter.currentIndexChanged.connect(self._refresh_filter)
         self.items_list.itemChanged.connect(self._update_counts)
         self._refresh_filter()
 
@@ -880,12 +945,12 @@ class CollectionSelectionDialog(QDialog):
 
     def _refresh_filter(self, *_args) -> None:
         query = _normalized_collection_text(self.search_input.text())
-        selected_genre = self.genre_filter.currentData()
+        selected_artist = self.artist_filter.currentData()
         for index in range(self.items_list.count()):
             row = self.items_list.item(index)
-            genre = row.data(Qt.ItemDataRole.UserRole + 1)
+            artist_keys = row.data(Qt.ItemDataRole.UserRole + 1) or []
             searchable = row.data(Qt.ItemDataRole.UserRole + 2) or ""
-            matches = (not selected_genre or genre == selected_genre) and (not query or query in searchable)
+            matches = (not selected_artist or selected_artist in artist_keys) and (not query or query in searchable)
             row.setHidden(not matches)
         self._update_counts()
 

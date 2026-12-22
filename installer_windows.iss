@@ -1,5 +1,5 @@
 #define AppName "MediaLivre"
-#define AppVersion "0.15.2"
+#define AppVersion "0.15.3"
 #define AppPublisher "MediaLivre contributors"
 #define AppExeName "MediaLivre.exe"
 
